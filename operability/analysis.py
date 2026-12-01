@@ -318,6 +318,8 @@ def make_map(points: pd.DataFrame, countries: gpd.GeoDataFrame, kind: str = "pro
         f'<div><span style="display:inline-block;width:11px;height:11px;background:{colour};'
         f'margin-right:5px"></span>{escape(label)}: {int(points.map_class.eq(label).sum())}</div>'
         for label, colour in colours.items())
+    period_note = (f"<div>Years: {escape(str(points.period.iloc[0]))}</div>"
+                   if kind in {"availability", "driver"} and points.period.nunique() == 1 else "")
     thresholds = ("<div>Low &gt;95%; Medium &gt;85-95%;<br>High &gt;75-85%; Very high &lt;=75%</div>"
                   if kind == "availability" else "")
     if kind == "driver":
@@ -327,7 +329,8 @@ def make_map(points: pd.DataFrame, countries: gpd.GeoDataFrame, kind: str = "pro
     result.get_root().html.add_child(folium.Element(
         '<div style="position:fixed;bottom:25px;left:15px;z-index:9999;background:white;'
         'padding:9px;border:1px solid #888;border-radius:4px;font-size:12px">'
-        f'<details open><summary><b>{title}</b></summary>{rows}{thresholds}</details></div>'))
+        f'<details open><summary><b>{title}</b>{period_note}</summary>'
+        f'{rows}{thresholds}</details></div>'))
     folium.LayerControl(collapsed=True).add_to(result)
     return result
 
@@ -433,6 +436,66 @@ Loading interactive map...</div>
 }})();
 </script>
 """
+
+
+def complete_years(root: Path, method_signature: Optional[str] = None) -> list:
+    """Single-year periods stored for every point that any year has, i.e. fully processed years."""
+    periods = available_periods(root)
+    if periods.empty:
+        return []
+    if method_signature is not None:
+        periods = periods.loc[periods.method_signature.eq(method_signature)]
+    years = periods.loc[periods.period.str.fullmatch(r"year_\d{4}")]
+    if years.empty:
+        return []
+    full = years.loc[years.completed_points.ge(years.completed_points.max())]
+    return sorted(int(name[5:]) for name in full.period)
+
+
+def years_label(years) -> str:
+    """Compact year list, e.g. 2019-2025 (7 years) or 2018, 2020-2022 (4 years)."""
+    years, runs = sorted(years), []
+    for year in years:
+        if runs and year == runs[-1][1] + 1:
+            runs[-1][1] = year
+        else:
+            runs.append([year, year])
+    text = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+    return f"{text} ({len(years)} year{'s' if len(years) != 1 else ''})"
+
+
+def pool_years(root: Path, years, method_signature: Optional[str] = None) -> pd.DataFrame:
+    """Pool stored single-year summaries into one multi-year summary per site and scenario.
+
+    Availabilities are weighted by observed hours, which equals the availability of the
+    concatenated hourly record. Frequency is events per observed year; duration is
+    weighted by event count. Risk and main driver are recomputed from pooled values.
+    """
+    years = sorted(years)
+    if not years:
+        return pd.DataFrame()
+    frames = [read_results(root, f"year_{year}", method_signature=method_signature)
+              for year in years]
+    data = pd.concat([f for f in frames if not f.empty], ignore_index=True)
+    names = ("wind", "short_wave", "ig")
+    columns = [f"{n}_availability" for n in names] + ["total_availability", "raw_availability"]
+    weight = data.observed_hours.astype(float)
+    for column in columns:
+        data[column] = data[column] * weight
+    data["duration"] = data.duration.fillna(0) * data.events
+    keys = ["site_id", "scenario"]
+    first = data.drop_duplicates(keys).set_index(keys)
+    total = data.groupby(keys)[columns + ["duration", "events", "observed_hours", "expected_hours"]].sum()
+    result = first.drop(columns=[c for c in total.columns if c in first.columns]).join(total)
+    for column in columns:
+        result[column] = result[column] / result.observed_hours
+    result["frequency"] = result.events / result.observed_hours * 8760
+    result["duration"] = (result.duration / result.events).where(result.events > 0, 0.0)
+    result["coverage_fraction"] = result.observed_hours / result.expected_hours
+    result["risk"] = model.risk_class(result.total_availability).astype(str)
+    result["main_driver"] = result.apply(model.main_driver, axis=1)
+    result["period"] = years_label(years)
+    return result.reset_index()
 
 
 def read_results(root: Path, period: str, table: str = "summary",

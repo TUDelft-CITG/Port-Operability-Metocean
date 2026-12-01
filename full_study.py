@@ -302,13 +302,32 @@ def _stream_grib_points(chunks, group, times):
     return result, digest.hexdigest(), size
 
 
-def _download_grib_file(remote, directory: Path, attempts: int = 3) -> Path:
+def _retry_cds(call, what: str, attempts: int = 10, max_delay: int = 300):
+    """Retry an idempotent CDS call on transient network or server errors."""
+    import requests
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except requests.RequestException as error:
+            response = getattr(error, "response", None)
+            code = response.status_code if response is not None else None
+            transient = code is None or code in (408, 429) or code >= 500
+            if not transient or attempt == attempts:
+                raise
+            delay = min(max_delay, 15 * 2 ** (attempt - 1))
+            print(f"CDS {what} failed ({type(error).__name__}); retry {attempt}/{attempts - 1} "
+                  f"in {delay}s.", flush=True)
+            time.sleep(delay)
+
+
+def _download_grib_file(remote, directory: Path, attempts: int = 10) -> Path:
     """Retain verified HTTP range prefixes so interrupted transfers can resume."""
     import requests
 
     if attempts < 1:
         raise ValueError("A positive transfer attempt limit is required.")
-    result = remote.get_results()
+    result = _retry_cds(remote.get_results, "results lookup")
     expected = int(result.content_length)
     if expected <= 0:
         raise ValueError("The prepared GRIB response must have a positive size.")
@@ -325,7 +344,7 @@ def _download_grib_file(remote, directory: Path, attempts: int = 3) -> Path:
     while offset < expected:
         end = min(expected - 1, offset + 64 * 1024**2 - 1)
         try:
-            result = remote.get_results()
+            result = _retry_cds(remote.get_results, "results lookup")
             if int(result.content_length) != expected:
                 raise ValueError("Prepared GRIB response size changed during transfer.")
             with requests.get(
@@ -344,15 +363,16 @@ def _download_grib_file(remote, directory: Path, attempts: int = 3) -> Path:
                 if target.stat().st_size != end + 1:
                     raise requests.ConnectionError("Incomplete GRIB byte range.")
         except requests.RequestException as error:
+            progressed = (target.stat().st_size if target.exists() else 0) > offset
             offset = target.stat().st_size if target.exists() else 0
-            interruptions += 1
+            interruptions = 1 if progressed else interruptions + 1
             print(f"GRIB transfer interrupted ({type(error).__name__}); retained "
                   f"{offset:,}/{expected:,} bytes.", flush=True)
             if interruptions >= attempts:
                 raise RuntimeError(
                     f"GRIB transfer interrupted {interruptions} times; {offset:,}/{expected:,} "
                     f"bytes retained locally for job {remote.request_id}.") from None
-            time.sleep(2 ** interruptions)
+            time.sleep(min(120, 2 ** interruptions))
             continue
         offset = target.stat().st_size
         print(f"GRIB transfer: {offset:,}/{expected:,} bytes "
@@ -406,7 +426,7 @@ def download_grib_years(sites, continents, years, root: Path, request_budget: in
             metadata = json.loads(manifest.read_text())
             if any(metadata.get(key) != value for key, value in identity.items()):
                 raise ValueError(f"Annual GRIB request/grid differs: {manifest}")
-            remote = client.client.get_remote(metadata["request_id"])
+            remote = _retry_cds(lambda: client.client.get_remote(metadata["request_id"]), "job lookup")
         else:
             attempt = 0
             while True:
@@ -430,7 +450,7 @@ def download_grib_years(sites, continents, years, root: Path, request_budget: in
         started = time.monotonic()
         last_status = None
         while True:
-            status = remote.status
+            status = _retry_cds(lambda: remote.status, "job status")
             if status != last_status:
                 print(f"{continent} {year}: GRIB job {remote.request_id} {status}", flush=True)
                 metadata["status"] = status
@@ -443,7 +463,7 @@ def download_grib_years(sites, continents, years, root: Path, request_budget: in
             if time.monotonic() - started >= max_wait_seconds:
                 raise CDSWaitTimeout(f"Job {remote.request_id} still {status}; saved for resume, not resubmitted.")
             time.sleep(10)
-        result = remote.get_results()
+        result = _retry_cds(remote.get_results, "results lookup")
         times = pd.date_range(f"{year}-01-01", f"{year + 1}-01-01", freq="h", inclusive="left")
         local_grib = None
         if transfer_directory is not None:
